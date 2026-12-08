@@ -10,16 +10,25 @@ misleading or invalid conclusions.
 
 ---
 
-## Status
+## What it does
 
-| Layer | State |
-|---|---|
-| SGML / XBRL parsers (`sec_extractor/parsers/`) | Working and tested, including a test on a real N-CSR header with the real `secsgml` library |
-| Format detection and routing (`FilingParser`) | Working and tested |
-| Ingestion and persistence (`TieredProcessor`, ORM storage, dead-letter queue) | **Incomplete.** The tiered table extractors are still placeholders, and 6 of the 9 integration tests in `tests/integration/` fail |
-| Discovery of new filings (`discovery/daily_feed.py`) | Present, not covered by tests |
+For each N-CSR / N-CSRS filing (mutual fund shareholder reports):
 
-The parsing layer is the part to use and review today.
+1. **Discover** the day's filings from the EDGAR daily index.
+2. **Download** the full submission (`.txt`: SGML header + every document).
+3. **Parse the header**: accession number, CIK, company, form, filing and period dates, SIC, state.
+4. **Choose a tier by file size**, so large reports do not stall the pipeline:
+
+   | Tier | Default size | What is extracted |
+   |---|---|---|
+   | standard | ≤ 10 MB | every data table, every text section, inline XBRL facts |
+   | limited | 10–50 MB | key statements only (holdings, assets & liabilities, operations, changes in net assets, highlights, expenses), capped in size, plus XBRL facts |
+   | minimal | 50–100 MB | headline figures from the text (NAV, net assets, expense ratio, turnover) |
+   | dead letter | > 100 MB | not processed, recorded for review |
+
+5. **Extract** from the main HTML report: tables are classified (schedule of investments, statements, highlights...) by the heading right before them and stored row by row with value types; inline XBRL facts are stored with their period and unit.
+6. **Store** everything for one filing in a single transaction (PostgreSQL in production, SQLite for tests and local runs). Re-processing replaces the previous extraction.
+7. **Handle failures** in a dead-letter queue: download errors, timeouts, memory and parsing errors are retried with exponential backoff (24h, 48h, 96h, max 192h, up to 5 attempts), each time with a lighter tier when needed.
 
 ---
 
@@ -31,23 +40,55 @@ Requires Python 3.11+.
 git clone https://github.com/thedatawithjose/edgar-sec-parser.git
 cd edgar-sec-parser
 pip install -r requirements.txt pytest
+cp .env.example .env    # then set DATABASE_URL and SEC_USER_AGENT
 
-pytest                      # parser tests (default)
-pytest tests/integration    # ingestion layer tests (currently failing, see Status)
+pytest                  # 74 tests: parsers, extraction, full pipeline, CLI
 ```
 
-Parse a filing from disk, no database or network needed:
+Process the bundled example submission, no network needed:
 
-```python
-from sec_extractor.parsers.integrated_parser import FilingParser
-
-result = FilingParser().parse_file("tests/test_parsers/fixtures/sample_n_csr.txt")
-meta = result.metadata
-print(result.success, meta.form_type, meta.company_name, meta.cik, meta.filing_date)
-# True N-CSR TIAA-CREF FUNDS 0001084380 20240731
+```bash
+DATABASE_URL=sqlite:///edgar.db SEC_USER_AGENT="Your Name you@example.com" \
+  python main.py --file tests/integration/fixtures/ncsr_submission.txt
 ```
 
-The ingestion layer reads its settings from environment variables (see `.env.example`): `DATABASE_URL` (PostgreSQL in production) and `SEC_USER_AGENT`, which the SEC requires on every request (`Your Name your.email@example.com`).
+Run against EDGAR (the SEC requires a real name and email in `SEC_USER_AGENT`):
+
+```bash
+python main.py --date 2024-07-31 --max-filings 5   # one day
+python main.py --backfill 3                        # the last 3 days
+python main.py --retry-dlq                         # retry failed filings that are due
+python main.py --summary                           # today's metrics and DLQ status
+```
+
+Results are printed as JSON on stdout; logs go to stderr and `logs/`. The exit code is 1 if any filing failed.
+
+---
+
+## Data model
+
+| Table | Content |
+|---|---|
+| `filings` | one row per filing: header fields, size, tier, status |
+| `filing_documents` | every document of the submission; `is_primary` marks the main report |
+| `ncsr_tables`, `ncsr_table_rows` | extracted tables and their cells in long format (`col_name`, `col_value`, `col_type`) |
+| `ncsr_sections` | text between headings, classified (commentary, expenses, portfolio...) |
+| `xbrl_facts` | inline XBRL facts with concept, value, unit, period and entity |
+| `fund_metadata` | fund name and headline figures |
+| `processing_results`, `processing_logs` | outcome and timing of each run |
+| `dead_letter_queue` | failed filings with failure type, attempts and next retry |
+
+Tables are created automatically on first run.
+
+---
+
+## Status and limits
+
+- **Tested end to end** on an example submission (real SGML header, made-up report in EDGAR's inline XBRL layout), on SQLite and on PostgreSQL 16. CI runs both.
+- **Not yet run against live EDGAR data from this repository's CI**: the network calls are faked in tests. The first real runs may surface layouts the extractors do not handle; failures land in the dead-letter queue rather than stopping the batch.
+- Table classification is keyword-based on the heading before each table. Unrecognized tables are stored as `other`.
+- Headline figures in `fund_metadata` come from text patterns and are a convenience; when a filing has inline XBRL, the facts in `xbrl_facts` are the authoritative values.
+- Timeouts use `SIGALRM`: enforced on Linux/macOS in the main thread only.
 
 ---
 
@@ -139,34 +180,38 @@ content safely.
 
 ## Testing
 
-The project includes:
-- Unit tests for parser integrations (run in CI on every push)
-- Integration tests for ingestion and persistence (currently failing, see Status)
-- Basic performance tests to detect regressions
+```bash
+pytest                                   # SQLite in memory
+TEST_DATABASE_URL=postgresql+psycopg2://user:pass@localhost:5432/edgar_test pytest tests/integration
+```
 
-Testing prioritizes correctness, schema consistency, and failure handling rather than
-absolute throughput benchmarks.
+- Parser tests on real-format SGML headers and EDGAR inline XBRL, with the real libraries
+- Unit tests for submission splitting, table classification, value types, discovery and timeouts
+- End-to-end pipeline tests: download (faked), tiers, storage, re-processing, dead-letter retries and backoff, cleanup, CLI
+- CI runs the suite on SQLite and the pipeline tests on PostgreSQL 16
 
 ---
 
 ## Project Structure
 ```
+main.py           # command line: --date, --backfill, --file, --retry-dlq, --summary
 sec_extractor/
-├── parsers/      # SGML / XBRL parsers and format routing
-├── core/         # Tiered processing, HTTP client, timeouts, metrics
-├── extractors/   # Table extractors per processing tier (not yet wired in)
-├── discovery/    # Filing discovery from the EDGAR daily feed
-├── storage/      # SQLAlchemy models, database manager, dead-letter queue
-└── config/       # Settings and table patterns
+├── core/         # TieredProcessor (pipeline), submission splitter, HTTP client, timeouts
+├── parsers/      # SGML header and inline XBRL parsers
+├── extractors/   # standard / limited / minimal tier extractors and shared HTML helpers
+├── discovery/    # EDGAR daily index
+├── storage/      # SQLAlchemy models, DatabaseManager, dead-letter queue
+└── config/       # settings (environment variables) and table keywords
 
 tests/
-├── test_parsers/ # Parser unit tests (run by default and in CI)
-├── performance/  # Parser performance checks
-└── integration/  # Ingestion and persistence tests
+├── test_parsers/ # parser tests, including real-format SGML and inline XBRL
+├── unit/         # submission splitting, table classification, discovery, timeouts
+├── integration/  # full pipeline and CLI (SQLite by default, PostgreSQL with TEST_DATABASE_URL)
+└── performance/  # standalone parser benchmark script
 
-scripts/          # One-off utilities for discovery and reprocessing
-notebooks/        # Parser exploration
-docs/             # Architecture diagram
+scripts/          # reprocess by CIK or date, list filings, process one submission URL
+notebooks/        # parser exploration
+docs/             # architecture diagram
 ```
 
 ---

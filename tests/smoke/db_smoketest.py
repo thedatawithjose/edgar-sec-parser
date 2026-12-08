@@ -16,9 +16,9 @@ def simple_db_test():
     print("🔥 Edgar Simple Database Smoke Test")
     print("=" * 40)
     
-    database_url = os.getenv("PG_DSN")
+    database_url = os.getenv("DATABASE_URL")
     if not database_url:
-        print("❌ Variable PG_DSN no encontrada en .env")
+        print("❌ Variable DATABASE_URL no encontrada")
         return False
     
     print(f"🔍 Conectando a la base de datos...")
@@ -74,7 +74,7 @@ def test_environment():
     """Verificar variables de entorno necesarias."""
     print("\n🔧 Verificando configuración del entorno...")
     
-    required_vars = ["PG_DSN"]
+    required_vars = ["DATABASE_URL"]
     all_present = True
     
     for var in required_vars:

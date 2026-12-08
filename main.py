@@ -1,147 +1,109 @@
 #!/usr/bin/env python3
-# -*- coding: utf-8 -*-
 """
-Main application entry point for the SEC Filing Extractor.
+Command-line entry point for the EDGAR N-CSR ingestion pipeline.
 
-This script orchestrates the daily processing of SEC filings. It can be run for a specific date
-or a backfill period. It discovers filings using the DailyFeed, checks for duplicates in the
-database, and then passes new filings to the TieredProcessor for extraction and storage.
+Examples:
+    python main.py --date 2024-07-31 --max-filings 5   # discover and process one day
+    python main.py --backfill 3                        # the last 3 days
+    python main.py --file path/to/submission.txt       # one local submission, no network
+    python main.py --retry-dlq                         # retry failed filings that are due
+    python main.py --summary                           # today's metrics and DLQ status
+
+Settings come from environment variables (see .env.example): DATABASE_URL and
+SEC_USER_AGENT are required.
 """
 import argparse
+import json
 import logging
 import os
 import sys
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
+from typing import List, Optional
 
-# Add project root to path to resolve imports if this script is run directly
-sys.path.insert(0, os.getcwd())
-
-from sqlalchemy.orm import Session
-
-from sec_extractor.config.settings import settings
-from sec_extractor.core.tiered_processor import TieredProcessor
-from sec_extractor.discovery.daily_feed import DailyFeed
-from sec_extractor.storage.database import DatabaseManager
-from sec_extractor.storage.models import Filing
-
-# --- Logging Setup ---
-# Configure logging to write to a file and to the console
-log_dir = "logs"
-os.makedirs(log_dir, exist_ok=True)
-run_log_file = os.path.join(log_dir, f"run_{datetime.now():%Y-%m-%d_%H-%M-%S}.log")
-
-logging.basicConfig(
-    level=logging.INFO,
-    format='%(asctime)s - %(name)s - %(levelname)s - %(message)s',
-    handlers=[
-        logging.FileHandler(run_log_file),
-        logging.StreamHandler(sys.stdout)
-    ]
-)
-logger = logging.getLogger(__name__)
+FORM_TYPES = ["N-CSR", "N-CSRS"]
 
 
-def process_filings_for_date(
-    db_session: Session,
-    processor: TieredProcessor,
-    target_date: datetime.date,
-    max_filings: int = None
-):
-    """
-    Discovers and processes all new N-CSR/S filings for a specific date.
-    """
-    logger.info(f"--- Starting processing for date: {target_date.isoformat()} ---")
-    
-    # 1. Discover filings for the target date
-    feed = DailyFeed()
-    form_types = ["N-CSR", "N-CSRS"]
-    discovered_filings = feed.get_filings_for_date(target_date, form_types=form_types)
-
-    if not discovered_filings:
-        logger.warning(f"No filings of types {form_types} found for {target_date.isoformat()}.")
-        return
-
-    logger.info(f"Discovered {len(discovered_filings)} filings.")
-
-    # 2. Filter out filings that are already in the database
-    accession_numbers = [f['accession_number'] for f in discovered_filings]
-    existing_filings = (
-        db_session.query(Filing.accession_number)
-        .filter(Filing.accession_number.in_(accession_numbers))
-        .all()
+def setup_logging(log_dir: str = "logs") -> None:
+    os.makedirs(log_dir, exist_ok=True)
+    log_file = os.path.join(log_dir, f"run_{datetime.now():%Y-%m-%d_%H-%M-%S}.log")
+    logging.basicConfig(
+        level=os.getenv("LOG_LEVEL", "INFO"),
+        format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
+        # Logs go to stderr so stdout carries only the JSON results.
+        handlers=[logging.FileHandler(log_file), logging.StreamHandler(sys.stderr)],
     )
-    existing_accession_numbers = {acc for (acc,) in existing_filings}
-    
-    new_filings = [
-        f for f in discovered_filings 
-        if f['accession_number'] not in existing_accession_numbers
-    ]
-
-    logger.info(f"Found {len(new_filings)} new filings to process.")
-
-    if not new_filings:
-        return
-
-    # 3. Process new filings, respecting the max_filings limit
-    filings_to_process = new_filings[:max_filings] if max_filings else new_filings
-    logger.info(f"Processing a maximum of {len(filings_to_process)} filings.")
-
-    for i, filing_meta in enumerate(filings_to_process):
-        accession_number = filing_meta['accession_number']
-        logger.info(f"Processing {i+1}/{len(filings_to_process)}: {accession_number} ({filing_meta['company_name']})")
-        try:
-            processor.process_filing(accession_number)
-        except Exception:
-            # The processor has its own internal error handling and DLQ.
-            # This catch is for unexpected failures in the orchestration loop.
-            logger.error(
-                f"An unexpected error occurred while orchestrating processing for {accession_number}.",
-                exc_info=True
-            )
-
-    logger.info(f"--- Finished processing for date: {target_date.isoformat()} ---")
 
 
-def main():
-    """Main function to drive the application."""
-    parser = argparse.ArgumentParser(description="SEC N-CSR Filing Extractor.")
-    parser.add_argument("--date", help="A specific date to process (YYYY-MM-DD).")
-    parser.add_argument("--backfill", type=int, help="Number of past days to process (for catch-up).")
-    parser.add_argument("--max-filings", type=int, help="Maximum number of filings to process per day.")
-    args = parser.parse_args()
+def dates_to_process(args: argparse.Namespace) -> List[date]:
+    if args.date:
+        return [datetime.strptime(args.date, "%Y-%m-%d").date()]
+    days = args.backfill or 1
+    yesterday = date.today() - timedelta(days=1)
+    return [yesterday - timedelta(days=i) for i in range(days)]
 
-    db_manager = DatabaseManager(settings.database_url)
-    session = db_manager.get_session()
-    processor = TieredProcessor(settings.database_url)
 
-    try:
-        dates_to_process = []
-        if args.date:
-            try:
-                dates_to_process.append(datetime.strptime(args.date, "%Y-%m-%d").date())
-            except ValueError:
-                logger.error("Invalid date format for --date. Please use YYYY-MM-DD.")
-                return
-        elif args.backfill:
-            today = datetime.now().date()
-            for i in range(args.backfill):
-                dates_to_process.append(today - timedelta(days=i))
-        else:
-            # Default to processing yesterday's filings
-            dates_to_process.append(datetime.now().date() - timedelta(days=1))
-        
-        logger.info(f"Processing for dates: {[d.isoformat() for d in dates_to_process]}")
+def process_date(processor, target_date: date, max_filings: Optional[int]) -> dict:
+    """Discover the day's N-CSR filings and process those not stored yet."""
+    from sec_extractor.discovery.daily_feed import DailyFeed
 
-        for target_date in dates_to_process:
-            process_filings_for_date(session, processor, target_date, args.max_filings)
+    log = logging.getLogger("main")
+    discovered = DailyFeed().get_filings_for_date(target_date, form_types=FORM_TYPES)
+    known = processor.db.existing_accessions([f["accession_number"] for f in discovered])
+    new = [f for f in discovered if f["accession_number"] not in known]
+    if max_filings:
+        new = new[:max_filings]
+    log.info(f"{target_date}: {len(discovered)} discovered, {len(known)} already stored, "
+             f"{len(new)} to process")
+    results = processor.process_batch(new)
+    return {
+        "date": target_date.isoformat(),
+        "discovered": len(discovered),
+        "processed": len(results),
+        "successful": sum(1 for r in results if r["success"]),
+    }
 
-    except Exception:
-        logger.critical("A critical error occurred in the main application loop.", exc_info=True)
-    finally:
-        logger.info("Closing database session.")
-        session.close()
-        logging.shutdown()
+
+def main(argv: Optional[List[str]] = None) -> int:
+    parser = argparse.ArgumentParser(description="SEC N-CSR filing ingestion")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--date", help="process filings of one day (YYYY-MM-DD)")
+    mode.add_argument("--backfill", type=int, help="process the last N days")
+    mode.add_argument("--file", help="process one local submission file (.txt or .htm)")
+    mode.add_argument("--retry-dlq", action="store_true", help="retry due dead-letter entries")
+    mode.add_argument("--summary", action="store_true", help="print metrics and DLQ status")
+    parser.add_argument("--max-filings", type=int, help="limit filings processed per day")
+    args = parser.parse_args(argv)
+
+    setup_logging()
+    # Imported after logging is configured: settings validates environment variables.
+    from sec_extractor.core.tiered_processor import TieredProcessor
+
+    processor = TieredProcessor()
+    log = logging.getLogger("main")
+
+    if args.summary:
+        print(json.dumps(processor.get_processing_summary(), indent=2, default=str))
+        return 0
+
+    if args.retry_dlq:
+        summary = processor.process_night_batch()
+        print(json.dumps(summary, indent=2))
+        return 0 if summary["failed"] == 0 else 1
+
+    if args.file:
+        with open(args.file, encoding="utf-8", errors="replace") as fh:
+            content = fh.read()
+        result = processor.process_filing({}, content=content)
+        print(json.dumps(result, indent=2, default=str))
+        return 0 if result["success"] else 1
+
+    failed = 0
+    for target_date in dates_to_process(args):
+        summary = process_date(processor, target_date, args.max_filings)
+        log.info(f"Summary: {summary}")
+        failed += summary["processed"] - summary["successful"]
+    return 0 if failed == 0 else 1
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

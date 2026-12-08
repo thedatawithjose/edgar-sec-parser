@@ -1,7 +1,7 @@
 import re
 from typing import Dict, Any
-from config.table_patterns import KEY_METRICS_PATTERNS
-from core.timeout_manager import timeout_context, TimeoutError
+from ..config.table_patterns import KEY_METRICS_PATTERNS
+from ..core.timeout_manager import timeout_context, TimeoutError
 
 class MinimalExtractor:
     """Extractor para archivos grandes (>50MB) - Solo métricas clave"""

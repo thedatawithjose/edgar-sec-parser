@@ -9,10 +9,10 @@ import argparse
 from datetime import datetime
 from typing import List, Dict
 
-from core.tiered_processor import TieredProcessor
-from storage.database import DatabaseManager
-from storage.dead_letter_queue import DeadLetterQueueManager
-from config.settings import settings
+from .core.tiered_processor import TieredProcessor
+from .storage.database import DatabaseManager
+from .storage.dead_letter_queue import DeadLetterQueueManager
+from .config.settings import settings
 
 class SECExtractorApp:
     """Aplicación principal del extractor"""

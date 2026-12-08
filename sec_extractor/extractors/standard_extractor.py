@@ -2,8 +2,8 @@ import pandas as pd
 import re
 from bs4 import BeautifulSoup
 from typing import Dict, List, Any
-from config.table_patterns import CRITICAL_TABLE_PATTERNS
-from core.timeout_manager import timeout_context, TimeoutError
+from ..config.table_patterns import CRITICAL_TABLE_PATTERNS
+from ..core.timeout_manager import timeout_context, TimeoutError
 
 class StandardExtractor:
     """Extractor para archivos pequeños (<10MB) - Procesamiento completo"""

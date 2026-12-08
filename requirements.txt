@@ -4,7 +4,7 @@
 requests>=2.32.0
 beautifulsoup4>=4.13.0
 lxml>=6.0.0
-selectolax>=0.3.33           # Fast HTML parser
+selectolax>=0.3.33,<1.0     # Fast HTML parser; secxbrl still imports the Modest backend removed in 1.0
 
 # Base de datos ORM
 sqlalchemy>=2.0.43

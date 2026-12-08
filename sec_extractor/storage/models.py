@@ -17,6 +17,9 @@ import enum
 
 Base = declarative_base()
 
+# JSONB on PostgreSQL, plain JSON elsewhere (SQLite for tests and local runs).
+JSONType = JSON().with_variant(JSONB(), "postgresql")
+
 # --- Enums para Tipos y Estados ---
 
 class ProcessingTier(str, enum.Enum):
@@ -41,12 +44,13 @@ class Filing(Base):
     """
     __tablename__ = "filings"
 
-    filing_id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    # Python attribute "id", database column "filing_id" (referenced by the other tables).
+    id: Mapped[int] = mapped_column("filing_id", Integer, primary_key=True)
     accession_number: Mapped[str] = mapped_column(String(32), unique=True, index=True, nullable=False)
     cik: Mapped[str] = mapped_column(String(20), index=True, nullable=False)
-    company_name: Mapped[str] = mapped_column(String(512))
-    form_type: Mapped[str] = mapped_column(String(32), index=True)
-    filed_at: Mapped[datetime] = mapped_column(Date, index=True)
+    company_name: Mapped[Optional[str]] = mapped_column(String(512))
+    form_type: Mapped[Optional[str]] = mapped_column(String(32), index=True)
+    filed_at: Mapped[Optional[datetime]] = mapped_column(Date, index=True)
     period_of_report: Mapped[Optional[datetime]] = mapped_column(Date, index=True)
     
     # Nuevos campos para parsing SGML/XBRL
@@ -98,9 +102,11 @@ class FilingDocument(Base):
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
     filing_id: Mapped[int] = mapped_column(ForeignKey("filings.filing_id"), index=True)
-    filename: Mapped[str] = mapped_column(String(512))
-    url: Mapped[str] = mapped_column(Text)
-    document_type: Mapped[str] = mapped_column(String(128))
+    sequence: Mapped[Optional[int]] = mapped_column(Integer)
+    filename: Mapped[Optional[str]] = mapped_column(String(512))
+    url: Mapped[Optional[str]] = mapped_column(Text)
+    document_type: Mapped[Optional[str]] = mapped_column(String(128))
+    description: Mapped[Optional[str]] = mapped_column(String(512))
     size_bytes: Mapped[Optional[int]] = mapped_column(Integer)
     is_primary: Mapped[bool] = mapped_column(Boolean, default=False)
 
@@ -118,7 +124,7 @@ class FundMetadata(Base):
     nav_per_share: Mapped[Optional[float]] = mapped_column(DECIMAL(10, 4))
     expense_ratio: Mapped[Optional[float]] = mapped_column(DECIMAL(6, 4))
     portfolio_date: Mapped[Optional[datetime]] = mapped_column(Date)
-    raw_data: Mapped[Optional[Dict[str, Any]]] = mapped_column(JSONB)
+    raw_data: Mapped[Optional[Dict[str, Any]]] = mapped_column(JSONType)
 
     filing: Mapped["Filing"] = relationship("Filing", back_populates="fund_metadata")
 
@@ -170,7 +176,7 @@ class NcsrXbrl(Base):
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
     filing_id: Mapped[int] = mapped_column(ForeignKey("filings.filing_id"), unique=True, index=True)
     xbrl_url: Mapped[str] = mapped_column(Text)
-    key_metrics: Mapped[Optional[Dict[str, Any]]] = mapped_column(JSONB)
+    key_metrics: Mapped[Optional[Dict[str, Any]]] = mapped_column(JSONType)
     raw_xml: Mapped[Optional[str]] = mapped_column(Text)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
 
@@ -202,7 +208,7 @@ class XbrlFact(Base):
     precision: Mapped[Optional[int]] = mapped_column(Integer)
     
     # Atributos adicionales como JSON
-    additional_attributes: Mapped[Optional[Dict[str, Any]]] = mapped_column(JSONB)
+    additional_attributes: Mapped[Optional[Dict[str, Any]]] = mapped_column(JSONType)
     
     created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
 
@@ -257,6 +263,8 @@ class DeadLetterQueue(Base):
     next_retry: Mapped[Optional[datetime]] = mapped_column(DateTime, index=True)
     suggested_tier: Mapped[Optional[str]] = mapped_column(String(20))
     priority: Mapped[int] = mapped_column(Integer, default=1, nullable=False, index=True)
+    error_details: Mapped[Optional[str]] = mapped_column(Text)
+    system_metrics: Mapped[Optional[Dict[str, Any]]] = mapped_column(JSONType)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, nullable=False)
     updated_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow, nullable=False)
 

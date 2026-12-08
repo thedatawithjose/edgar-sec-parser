@@ -1,7 +1,8 @@
 """
-Parser integration module for TieredProcessor.
-This module provides the integration layer between the new parser system
-and the existing Edgar pipeline TieredProcessor.
+ParserManager: runs the integrated SGML/XBRL parser on raw content and returns
+a summary dict. Used by the parser performance script
+(tests/performance/test_parser_performance.py); the ingestion pipeline calls
+the parsers directly from TieredProcessor.
 """
 
 import logging
@@ -11,7 +12,6 @@ import time
 
 from ..parsers.integrated_parser import FilingParser, create_parser, get_available_parsers
 from ..parsers.base import ParsingResult, FilingMetadata, XBRLFact
-from ..storage.database import DatabaseManager
 
 logger = logging.getLogger(__name__)
 
@@ -264,152 +264,3 @@ class ParserManager:
                 "available": self.filing_parser.available if self.filing_parser else False
             } if self.filing_parser else None
         }
-
-
-class DatabaseResultManager:
-    """
-    Manager for saving parser results to database.
-    Handles the conversion and storage of new parser results.
-    """
-    
-    def __init__(self, db_manager: DatabaseManager):
-        """Initialize with database manager."""
-        self.db = db_manager
-    
-    def save_parser_results(
-        self, 
-        filing_id: int, 
-        parsing_result: ParsingResult, 
-        tier: str
-    ) -> bool:
-        """
-        Save parser results to database with enhanced XBRL support.
-        
-        Args:
-            filing_id: Filing database ID
-            parsing_result: Result from parser system
-            tier: Processing tier
-            
-        Returns:
-            True if successful, False otherwise
-        """
-        session = self.db.get_session()
-        
-        try:
-            # Update Filing with parser-specific fields
-            self._update_filing_with_parser_data(session, filing_id, parsing_result, tier)
-            
-            # Save XBRL facts if available
-            if parsing_result.xbrl_facts:
-                self._save_xbrl_facts(session, filing_id, parsing_result.xbrl_facts)
-            
-            # Update or create fund metadata with enhanced information
-            if parsing_result.metadata:
-                self._save_enhanced_metadata(session, filing_id, parsing_result.metadata)
-            
-            session.commit()
-            logger.info(f"Successfully saved parser results for filing {filing_id}")
-            return True
-            
-        except Exception as e:
-            session.rollback()
-            logger.error(f"Error saving parser results for filing {filing_id}: {e}")
-            return False
-        finally:
-            session.close()
-    
-    def _update_filing_with_parser_data(self, session, filing_id: int, result: ParsingResult, tier: str):
-        """Update Filing record with parser-specific information."""
-        from ..storage.models import Filing
-        
-        filing = session.query(Filing).filter(Filing.id == filing_id).first()
-        if not filing:
-            raise ValueError(f"Filing {filing_id} not found")
-        
-        # Update parser timing information
-        filing.integrated_parsing_time = result.parsing_time
-        filing.xbrl_facts_count = len(result.xbrl_facts)
-        
-        # Determine parsing strategy and success flags
-        if result.raw_data:
-            strategy_info = result.raw_data.get("strategy", {})
-            if strategy_info.get("use_sgml") and strategy_info.get("use_xbrl"):
-                filing.parsing_strategy = "hybrid"
-                filing.sgml_parsed = True
-                filing.xbrl_parsed = True
-            elif strategy_info.get("use_sgml"):
-                filing.parsing_strategy = "sgml_only"
-                filing.sgml_parsed = True
-                filing.xbrl_parsed = False
-            elif strategy_info.get("use_xbrl"):
-                filing.parsing_strategy = "xbrl_only"
-                filing.sgml_parsed = False
-                filing.xbrl_parsed = True
-        
-        # Update metadata from parser if available
-        if result.metadata:
-            metadata = result.metadata
-            if metadata.acceptance_datetime:
-                filing.acceptance_datetime = metadata.acceptance_datetime
-            if metadata.sic:
-                filing.sic = metadata.sic
-            if metadata.state_of_incorporation:
-                filing.state_of_incorporation = metadata.state_of_incorporation
-            if metadata.fiscal_year_end:
-                filing.fiscal_year_end = metadata.fiscal_year_end
-            if metadata.business_address:
-                filing.business_address = metadata.business_address
-            if metadata.business_phone:
-                filing.business_phone = metadata.business_phone
-        
-        filing.updated_at = datetime.utcnow()
-    
-    def _save_xbrl_facts(self, session, filing_id: int, xbrl_facts: List[XBRLFact]):
-        """Save XBRL facts to database."""
-        from ..storage.models import XbrlFact
-        
-        for fact in xbrl_facts:
-            db_fact = XbrlFact(
-                filing_id=filing_id,
-                concept=fact.concept,
-                value=fact.value,
-                unit_ref=fact.unit_ref,
-                context_ref=fact.context_ref,
-                period_start_date=fact.period_start_date,
-                period_end_date=fact.period_end_date,
-                period_instant=fact.period_instant,
-                entity_identifier=fact.entity_identifier,
-                decimals=fact.decimals,
-                scale=fact.scale,
-                precision=fact.precision,
-                additional_attributes=fact.additional_attributes
-            )
-            session.add(db_fact)
-        
-        logger.info(f"Saved {len(xbrl_facts)} XBRL facts for filing {filing_id}")
-    
-    def _save_enhanced_metadata(self, session, filing_id: int, metadata: FilingMetadata):
-        """Save enhanced metadata information."""
-        from ..storage.models import FundMetadata
-        
-        # Check if metadata already exists
-        existing_metadata = session.query(FundMetadata).filter(
-            FundMetadata.filing_id == filing_id
-        ).first()
-        
-        if existing_metadata:
-            # Update existing metadata with new parser information
-            if metadata.company_name:
-                existing_metadata.fund_name = metadata.company_name
-            # Add other metadata updates as needed
-            existing_metadata.raw_data = metadata.additional_metadata or {}
-        else:
-            # Create new metadata record
-            fund_metadata = FundMetadata(
-                filing_id=filing_id,
-                fund_name=metadata.company_name,
-                raw_data=metadata.additional_metadata or {}
-            )
-            session.add(fund_metadata)
-        
-        logger.debug(f"Updated metadata for filing {filing_id}")

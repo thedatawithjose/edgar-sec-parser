@@ -1,9 +1,9 @@
 import unittest
 import os
-from core.tiered_processor import TieredProcessor
-from extractors.standard_extractor import StandardExtractor
-from extractors.limited_extractor import LimitedExtractor
-from extractors.minimal_extractor import MinimalExtractor
+from sec_extractor.core.tiered_processor import TieredProcessor
+from sec_extractor.extractors.standard_extractor import StandardExtractor
+from sec_extractor.extractors.limited_extractor import LimitedExtractor
+from sec_extractor.extractors.minimal_extractor import MinimalExtractor
 
 class TestProcessors(unittest.TestCase):
     

@@ -181,16 +181,29 @@ class SGMLParser(BaseParser):
         """
         try:
             # Normalize keys (secsgml returns bytes keys) and extract known fields
-            normalized = {}
-            for key, val in metadata_dict.items():
-                # Convert bytes key to string and normalize
-                str_key = normalize_key(key).lower().replace('-', '_')
-                # Convert bytes value to string if needed
-                if isinstance(val, bytes):
-                    str_val = safe_decode(val)
-                else:
-                    str_val = val
-                normalized[str_key] = str_val
+            # Company fields (CIK, name, SIC...) sit in nested sections such as
+            # FILER > COMPANY-DATA, so flatten nested sections into one level.
+            # Top-level keys win; for several filers, the first one is used.
+            normalized: Dict[str, Any] = {}
+
+            def flatten(section: Dict[Any, Any]) -> None:
+                nested = []
+                for key, val in section.items():
+                    str_key = normalize_key(key).lower().replace('-', '_')
+                    if str_key == "documents":  # per-document entries, not header fields
+                        continue
+                    if isinstance(val, list) and val and isinstance(val[0], dict):
+                        val = val[0]
+                    if isinstance(val, dict):
+                        nested.append(val)
+                        continue
+                    if isinstance(val, bytes):
+                        val = safe_decode(val)
+                    normalized.setdefault(str_key, val)
+                for child in nested:
+                    flatten(child)
+
+            flatten(metadata_dict)
             
             # Map secsgml fields to our metadata structure
             metadata = FilingMetadata(

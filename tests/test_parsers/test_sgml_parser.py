@@ -62,7 +62,7 @@ class TestSGMLParser:
             "conformed_submission_type": "N-CSR"
         }
         mock_xbrl_content = ["<ix:nonFraction>12345</ix:nonFraction>"]
-        mock_secsgml.parse_sgml.return_value = (mock_metadata, mock_xbrl_content)
+        mock_secsgml.parse_sgml_content_into_memory.return_value = (mock_metadata, mock_xbrl_content)
         
         result = self.parser.parse(sample_sgml_content)
         
@@ -82,7 +82,7 @@ class TestSGMLParser:
     @patch('sec_extractor.parsers.sgml_parser.secsgml')
     def test_parse_secsgml_error(self, mock_secsgml, sample_sgml_content):
         """Test parsing handles secsgml errors gracefully."""
-        mock_secsgml.parse_sgml.side_effect = Exception("Parse error")
+        mock_secsgml.parse_sgml_content_into_memory.side_effect = Exception("Parse error")
         
         result = self.parser.parse(sample_sgml_content)
         
@@ -97,7 +97,7 @@ class TestSGMLParser:
     def test_parse_unexpected_format(self, mock_secsgml, sample_sgml_content):
         """Test parsing handles unexpected secsgml return format."""
         # Return unexpected format instead of tuple
-        mock_secsgml.parse_sgml.return_value = "unexpected"
+        mock_secsgml.parse_sgml_content_into_memory.return_value = "unexpected"
         
         result = self.parser.parse(sample_sgml_content)
         
@@ -211,3 +211,24 @@ class TestSGMLParserMetadataExtraction:
         result = parser._extract_metadata("not a dict")
         
         assert result is None
+
+
+@pytest.mark.skipif(not SECSGML_AVAILABLE, reason="secsgml library not available")
+def test_real_filing_header_fields(sample_sgml_content):
+    """Parse a real N-CSR header with the real secsgml library (no mocks).
+
+    Company fields live under FILER > COMPANY-DATA, so they must be read from
+    the nested sections, not only from the top level.
+    """
+    result = SGMLParser().parse(sample_sgml_content)
+
+    assert result.success
+    meta = result.metadata
+    assert meta.accession_number == "0001193125-24-194739"
+    assert meta.form_type == "N-CSR"
+    assert meta.filing_date == "20240731"
+    assert meta.period_of_report == "20240531"
+    assert meta.cik == "0001084380"
+    assert meta.company_name == "TIAA-CREF FUNDS"
+    assert meta.state_of_incorporation == "MA"
+    assert meta.fiscal_year_end == "0531"

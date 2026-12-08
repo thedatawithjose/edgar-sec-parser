@@ -10,6 +10,47 @@ misleading or invalid conclusions.
 
 ---
 
+## Status
+
+| Layer | State |
+|---|---|
+| SGML / XBRL parsers (`sec_extractor/parsers/`) | Working and tested, including a test on a real N-CSR header with the real `secsgml` library |
+| Format detection and routing (`FilingParser`) | Working and tested |
+| Ingestion and persistence (`TieredProcessor`, ORM storage, dead-letter queue) | **Incomplete.** The tiered table extractors are still placeholders, and 6 of the 9 integration tests in `tests/integration/` fail |
+| Discovery of new filings (`discovery/daily_feed.py`) | Present, not covered by tests |
+
+The parsing layer is the part to use and review today.
+
+---
+
+## Quick start
+
+Requires Python 3.11+.
+
+```bash
+git clone https://github.com/thedatawithjose/edgar-sec-parser.git
+cd edgar-sec-parser
+pip install -r requirements.txt pytest
+
+pytest                      # parser tests (default)
+pytest tests/integration    # ingestion layer tests (currently failing, see Status)
+```
+
+Parse a filing from disk, no database or network needed:
+
+```python
+from sec_extractor.parsers.integrated_parser import FilingParser
+
+result = FilingParser().parse_file("tests/test_parsers/fixtures/sample_n_csr.txt")
+meta = result.metadata
+print(result.success, meta.form_type, meta.company_name, meta.cik, meta.filing_date)
+# True N-CSR TIAA-CREF FUNDS 0001084380 20240731
+```
+
+The ingestion layer reads its settings from environment variables (see `.env.example`): `DATABASE_URL` (PostgreSQL in production) and `SEC_USER_AGENT`, which the SEC requires on every request (`Your Name your.email@example.com`).
+
+---
+
 ## Context
 
 SEC filings are semi-structured documents published in multiple formats, with frequent
@@ -99,8 +140,8 @@ content safely.
 ## Testing
 
 The project includes:
-- Unit tests for parser integrations
-- Integration tests for ingestion and persistence
+- Unit tests for parser integrations (run in CI on every push)
+- Integration tests for ingestion and persistence (currently failing, see Status)
 - Basic performance tests to detect regressions
 
 Testing prioritizes correctness, schema consistency, and failure handling rather than
@@ -111,18 +152,21 @@ absolute throughput benchmarks.
 ## Project Structure
 ```
 sec_extractor/
-├── parsers/      # SGML / XBRL parser integrations
-├── core/         # Routing and processing logic
-├── discovery/    # Filing discovery utilities
-├── storage/      # Database models and persistence
-└── tests/        # Unit, integration, and performance tests
+├── parsers/      # SGML / XBRL parsers and format routing
+├── core/         # Tiered processing, HTTP client, timeouts, metrics
+├── extractors/   # Table extractors per processing tier (not yet wired in)
+├── discovery/    # Filing discovery from the EDGAR daily feed
+├── storage/      # SQLAlchemy models, database manager, dead-letter queue
+└── config/       # Settings and table patterns
 
-docs/
-└── arquitecture.png
+tests/
+├── test_parsers/ # Parser unit tests (run by default and in CI)
+├── performance/  # Parser performance checks
+└── integration/  # Ingestion and persistence tests
 
-scripts/
-
-notebooks/
+scripts/          # One-off utilities for discovery and reprocessing
+notebooks/        # Parser exploration
+docs/             # Architecture diagram
 ```
 
 ---

@@ -1,74 +1,36 @@
 #!/usr/bin/env python3
 """
-Runs the TieredProcessor for a single filing accession number.
-Usage: python scripts/process_one_runner.py <accession_number>
-Example: python scripts/process_one_runner.py 0001193125-24-194739
+Process one filing from its EDGAR submission URL.
+
+Usage:
+    python scripts/process_one_runner.py <submission_url>
+Example:
+    python scripts/process_one_runner.py \
+        https://www.sec.gov/Archives/edgar/data/1084380/0001193125-24-194739.txt
+
+For a local file use:  python main.py --file path/to/submission.txt
 """
 import argparse
+import json
+import logging
 import os
 import sys
-import logging
 
-# Add project root to path to resolve imports
 sys.path.insert(0, os.getcwd())
 
-from sec_extractor.core.tiered_processor import TieredProcessor
-from sec_extractor.config.settings import settings
-from sec_extractor.storage.database import DatabaseManager
+from sec_extractor.core.tiered_processor import TieredProcessor  # noqa: E402
 
-# --- Logging Setup ---
-logging.basicConfig(
-    level=logging.INFO,
-    format='%(asctime)s - %(levelname)s - %(message)s',
-    stream=sys.stdout
-)
-logger = logging.getLogger(__name__)
+logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(levelname)s - %(message)s")
 
-def run_processor(accession_number: str):
-    """
-    Initializes and runs the TieredProcessor for a single accession number.
-    """
-    logger.info(f"Initializing TieredProcessor for accession number: {accession_number}")
-    
-    # The processor requires a database session for its operations
-    db_manager = DatabaseManager(settings.database_url)
-    session = db_manager.get_session()
-    
-    try:
-        processor = TieredProcessor(session)
-        result = processor.process_filing(accession_number)
-        
-        if result:
-            logger.info(f"Successfully processed and saved filing.")
-            logger.info(f"Result: {result.dict()}")
-        else:
-            logger.warning(f"Processing may have failed or filing was skipped. Check logs for details.")
-            
-    except Exception as e:
-        logger.error(f"An error occurred during processing: {e}", exc_info=True)
-    finally:
-        logger.info("Closing database session.")
-        session.close()
 
-def main():
-    """
-    Main function to drive the script.
-    """
-    parser = argparse.ArgumentParser(
-        description="Run the SEC filing processor for a single accession number."
-    )
-    parser.add_argument(
-        'accession_number',
-        help="The accession number of the filing to process (e.g., '0001193125-24-194739')."
-    )
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawTextHelpFormatter)
+    parser.add_argument("submission_url")
     args = parser.parse_args()
+    result = TieredProcessor().process_filing({"filing_url": args.submission_url})
+    print(json.dumps(result, indent=2, default=str))
+    return 0 if result["success"] else 1
 
-    accession_number = args.accession_number.strip()
-    if not accession_number:
-        logger.error("Accession number cannot be empty.")
-        return
-
-    run_processor(accession_number)
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

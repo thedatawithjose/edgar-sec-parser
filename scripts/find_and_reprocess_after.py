@@ -31,7 +31,7 @@ def get_filings_to_reprocess(db_session: Session, after_date: datetime) -> list[
     Queries the database for all filings on or after a given date.
     """
     logger.info(f"Querying database for filings on or after {after_date.date()}...")
-    filings = db_session.query(Filing).filter(Filing.filing_date >= after_date).order_by(Filing.filing_date).all()
+    filings = db_session.query(Filing).filter(Filing.filed_at >= after_date.date()).order_by(Filing.filed_at).all()
     
     if not filings:
         logger.warning(f"No filings found on or after {after_date.date()}.")
@@ -44,8 +44,9 @@ def get_filings_to_reprocess(db_session: Session, after_date: datetime) -> list[
             "cik": f.cik,
             "company_name": f.company_name,
             "form_type": f.form_type,
-            "filing_date": f.filing_date.isoformat() if f.filing_date else None,
+            "filing_date": f.filed_at.isoformat() if f.filed_at else None,
             "period_of_report": f.period_of_report.isoformat() if f.period_of_report else None,
+            "filing_url": f.filing_url,
             "filing_html_url": f.filing_html_url,
             "file_size_mb": f.file_size_mb,
         })

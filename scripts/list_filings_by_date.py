@@ -34,8 +34,8 @@ def list_filings(db_session: Session, start_date: datetime, end_date: datetime):
     
     filings = (
         db_session.query(Filing)
-        .filter(and_(Filing.filing_date >= start_date, Filing.filing_date <= end_date))
-        .order_by(Filing.filing_date, Filing.company_name)
+        .filter(and_(Filing.filed_at >= start_date, Filing.filed_at <= end_date))
+        .order_by(Filing.filed_at, Filing.company_name)
         .all()
     )
 
@@ -49,7 +49,7 @@ def list_filings(db_session: Session, start_date: datetime, end_date: datetime):
 
     for f in filings:
         print(
-            f"{f.filing_date.strftime('%Y-%m-%d'):<12} | "
+            f"{f.filed_at.strftime('%Y-%m-%d'):<12} | "
             f"{f.cik:<12} | "
             f"{f.accession_number:<20} | "
             f"{f.company_name[:48]:<50} | "

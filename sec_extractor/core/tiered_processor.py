@@ -1,495 +1,356 @@
 """
-TieredProcessor actualizado para usar SQLAlchemy ORM y el nuevo sistema de parsers
-Mantiene la lógica tiered pero usa el nuevo DatabaseManager y parsers integrados
+TieredProcessor: turns one EDGAR submission into stored, structured data.
+
+For each filing:
+  1. Download the full submission (.txt) unless the content is given.
+  2. Parse the SGML header (accession, CIK, company, form, dates).
+  3. Choose a tier from the file size: standard / limited / minimal, or send
+     files above the large threshold straight to the dead-letter queue.
+  4. Under the tier's time limit: split the submission into documents, pick the
+     main HTML report, extract tables and sections with the tier's extractor,
+     and read inline XBRL facts.
+  5. Save everything in one transaction. Any failure goes to the dead-letter
+     queue with a retry schedule; the night batch retries due entries.
 """
 
-import time
 import logging
-from typing import Dict, Any, List, Optional
-from datetime import datetime
+import time
+import traceback
+from typing import Any, Dict, List, Optional
 
-from ..storage.database import DatabaseManager
-from ..storage.dead_letter_queue import DeadLetterQueueManager
 from ..config.settings import settings
-from .timeout_manager import TimeoutManager, TimeoutError
-from .metrics import MetricsLogger
-from .http_client import http_client
-from .parser_integration import ParserManager, DatabaseResultManager
-from ..extractors import parsers
-from ..storage import models
-
-# Si más adelante agregas extractores reales, importa y reemplaza _mock_extractor:
-# from ..extractors.standard_extractor import StandardExtractor
-# from ..extractors.limited_extractor import LimitedExtractor
-# from ..extractors.minimal_extractor import MinimalExtractor
+from ..extractors import EXTRACTORS
+from ..parsers.base import FilingMetadata, XBRLFact
+from ..parsers.sgml_parser import SECSGML_AVAILABLE, SGMLParser
+from ..parsers.xbrl_parser import SECXBRL_AVAILABLE, XBRLParser
+from ..storage.dead_letter_queue import DeadLetterQueueManager
+from ..storage.database import DatabaseManager
+from .metrics import ProcessingMetrics
+from .submission import primary_document, split_submission
+from .timeout_manager import TimeoutError, timeout_context
 
 logger = logging.getLogger(__name__)
 
+BYTES_PER_MB = 1024 * 1024
+
+
+class ProcessingFailure(Exception):
+    """A failure with a known DLQ category (network, parsing, storage...)."""
+
+    def __init__(self, message: str, failure_type: str):
+        super().__init__(message)
+        self.failure_type = failure_type
+
 
 class TieredProcessor:
-    """
-    Procesador principal con sistema tiered usando SQLAlchemy ORM y parsers integrados.
-    """
+    def __init__(
+        self,
+        database_url: Optional[str] = None,
+        db: Optional[DatabaseManager] = None,
+        http_client: Any = None,
+    ):
+        self.db = db or DatabaseManager(database_url or settings.database_url)
+        self.dlq = DeadLetterQueueManager(self.db)
+        self._http = http_client
+        self.metrics = ProcessingMetrics()
+        self.sgml_parser = SGMLParser() if SECSGML_AVAILABLE else None
+        self.xbrl_parser = XBRLParser() if SECXBRL_AVAILABLE else None
+        if self.sgml_parser is None:
+            logger.warning("secsgml not installed: SGML headers will not be parsed")
+        if self.xbrl_parser is None:
+            logger.warning("secxbrl not installed: inline XBRL facts will not be extracted")
 
-    def __init__(self, database_url: Optional[str] = None):
-        """
-        Inicializa el procesador con backend ORM y sistema de parsers.
+    @property
+    def http(self):
+        if self._http is None:  # created lazily so offline use needs no network client
+            from .http_client import http_client
 
-        Args:
-            database_url: URL de base de datos (opcional; usa settings si no se proporciona).
-        """
-        self.database_url = database_url or settings.database_url
+            self._http = http_client
+        return self._http
 
-        # ORM managers
-        self.db = DatabaseManager(self.database_url)
-        self.dlq = DeadLetterQueueManager(self.database_url)
+    # === Public API ===
 
-        # Infra
-        self.timeout_manager = TimeoutManager(settings)
-        self.metrics = MetricsLogger()
-
-        # Nuevo sistema de parsers
-        self.parser_manager = ParserManager()
-        self.db_result_manager = DatabaseResultManager(self.db)
-
-        # Extractores legacy (mock por ahora)
-        self.extractors = {
-            "standard": self._mock_extractor,
-            "limited": self._mock_extractor,
-            "minimal": self._mock_extractor,
-        }
-
-        logger.info(
-            f"TieredProcessor initialized with ORM backend. "
-            f"Parser integration available: {self.parser_manager.is_available()}"
-        )
-
-    # === API PRINCIPAL ===
-
-    def process_filing(self, filing_meta: Dict[str, Any], html_content: str) -> Dict[str, Any]:
-        """
-        Procesa un filing usando el sistema tiered con persistencia ORM.
+    def process_filing(
+        self,
+        filing_meta: Dict[str, Any],
+        content: Optional[str] = None,
+        force_tier: Optional[str] = None,
+        is_retry: bool = False,
+    ) -> Dict[str, Any]:
+        """Process one filing end to end and return a summary.
 
         Args:
-            filing_meta: Metadatos del filing
-            html_content: Contenido HTML del filing
-
-        Returns:
-            Dict: Resultado del procesamiento
+            filing_meta: at least ``filing_url`` (to download) or ``content``;
+                discovery also provides accession_number, cik, company_name,
+                form_type and filing_date.
+            content: full submission text, if already available.
+            force_tier: tier to use instead of the size-based one (DLQ retries).
+            is_retry: when True, a failure is reported back to the caller
+                instead of being added to the DLQ a second time.
         """
-        start_time = time.time()
+        start = time.time()
+        meta = dict(filing_meta)
         filing_id: Optional[int] = None
-        tier: Optional[str] = None  # evitar UnboundLocalError en except
+        tier: Optional[str] = None
+        size_mb = float(meta.get("file_size_mb") or 0.0)
 
         try:
-            # Crear/actualizar filing (upsert)
-            filing_id = self.db.create_or_update_filing(filing_meta)
-            logger.info(f"Processing filing {filing_id}: {filing_meta.get('accession_number')}")
+            if content is None:
+                content = self._download(meta)
+            size_mb = len(content.encode("utf-8", errors="ignore")) / BYTES_PER_MB
+            meta["file_size_mb"] = round(size_mb, 3)
 
-            # Determinar tier según tamaño
-            file_size_mb = float(filing_meta.get("file_size_mb", 0.0))
-            tier = self._determine_processing_tier(file_size_mb)
-
-            # Marcar "processing"
-            self.db.update_filing_processing_status(filing_id, tier, "processing")
-
-            # Dead letter inmediato por tamaño
-            if tier == "dead_letter":
-                return self._handle_dead_letter_filing(filing_id, filing_meta, file_size_mb)
-
-            # Ejecutar extractor con timeout por tier
-            processing_result = self._process_with_tier(tier, html_content, filing_meta)
-
-            # Métricas/resultado final
-            total_duration = time.time() - start_time
-            processing_result["processing_duration"] = total_duration
-            processing_result["filing_id"] = filing_id
-            processing_result["processing_tier"] = tier
-
-            # Persistir resultado
-            saved = self.db.save_processing_result(filing_id, processing_result, tier)
-            
-            # Si tenemos parser results disponibles, guardar también con el nuevo sistema
-            if (self.parser_manager.is_available() and 
-                processing_result.get("parser_timing") and 
-                hasattr(processing_result, 'parser_raw_data')):
-                
-                # Intentar guardar resultados del parser también
-                try:
-                    # Convertir resultado a formato de parser si es necesario
-                    self._save_enhanced_parser_results(filing_id, processing_result, tier)
-                except Exception as e:
-                    logger.warning(f"Failed to save enhanced parser results: {e}")
-            
-            if saved:
-                self.metrics.daily_metrics.record_success(tier, total_duration, file_size_mb)
-                logger.info(
-                    f"Successfully processed filing {filing_id} with tier {tier} in {total_duration:.2f}s"
+            header = self._parse_header(content)
+            merged = {**meta, **{k: v for k, v in header.items() if v}}
+            if not merged.get("accession_number") or not merged.get("cik"):
+                raise ProcessingFailure(
+                    "accession_number and cik are required (not in metadata or SGML header)",
+                    "parsing",
                 )
-            else:
-                logger.error(f"Failed to save processing result for filing {filing_id}")
 
-            return processing_result
+            filing_id = self.db.create_or_update_filing(merged)
+            tier = force_tier or settings.determine_processing_tier(size_mb)
+            logger.info(
+                f"Filing {filing_id} {merged['accession_number']} "
+                f"({size_mb:.2f} MB) -> tier {tier}"
+            )
+
+            if tier == "dead_letter":
+                message = (
+                    f"File too large for processing: {size_mb:.1f} MB > "
+                    f"{settings.LARGE_FILE_THRESHOLD} MB"
+                )
+                self.db.update_filing_processing_status(filing_id, tier, "dead_letter")
+                if not is_retry:
+                    self.dlq.add_filing(filing_id, message, size_mb, "file_too_large", tier)
+                return self._failure(filing_id, tier, message, "file_too_large", start)
+
+            self.db.update_filing_processing_status(filing_id, tier, "processing")
+            with timeout_context(settings.get_timeout_for_tier(tier)):
+                result = self._extract(content, merged, tier)
+
+            result["metadata"] = header
+            result["parsing"]["sgml_parsed"] = bool(header)
+            has_facts = result["parsing"]["xbrl_parsed"]
+            result["parsing"]["parsing_strategy"] = (
+                "hybrid" if header and has_facts else "sgml_only" if header
+                else "xbrl_only" if has_facts else None
+            )
+            result["processing_duration"] = time.time() - start
+            if not self.db.save_processing_result(filing_id, result, tier):
+                raise ProcessingFailure("Could not save processing result", "storage")
+
+            self.metrics.record_success(tier, result["processing_duration"], size_mb)
+            logger.info(
+                f"Filing {filing_id} done: {len(result['tables'])} tables, "
+                f"{len(result['sections'])} sections, {len(result['xbrl_facts'])} XBRL facts "
+                f"in {result['processing_duration']:.2f}s"
+            )
+            return {
+                "success": True,
+                "filing_id": filing_id,
+                "accession_number": merged["accession_number"],
+                "processing_tier": tier,
+                "table_count": len(result["tables"]),
+                "section_count": len(result["sections"]),
+                "xbrl_facts_count": len(result["xbrl_facts"]),
+                "processing_duration": result["processing_duration"],
+            }
 
         except TimeoutError as e:
-            return self._handle_timeout_error(
-                filing_id, filing_meta, tier or "unknown", str(e), time.time() - start_time
-            )
+            return self._handle_failure(filing_id, meta, tier, str(e), "timeout", start, is_retry)
         except MemoryError as e:
-            return self._handle_memory_error(
-                filing_id, filing_meta, tier or "unknown", str(e), time.time() - start_time
-            )
+            return self._handle_failure(filing_id, meta, tier, f"Out of memory: {e}", "memory", start, is_retry)
+        except ProcessingFailure as e:
+            return self._handle_failure(filing_id, meta, tier, str(e), e.failure_type, start, is_retry)
         except Exception as e:
-            return self._handle_general_error(
-                filing_id, filing_meta, tier or "unknown", str(e), time.time() - start_time
+            return self._handle_failure(
+                filing_id, meta, tier, f"{type(e).__name__}: {e}", "processing", start, is_retry,
+                details=traceback.format_exc(),
             )
 
-    def process_batch(self, batch_filings: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-        """
-        Procesa un lote de filings.
-
-        Args:
-            batch_filings: Lista de metadatos de filings
-
-        Returns:
-            List[Dict]: Resultados del procesamiento
-        """
-        results: List[Dict[str, Any]] = []
-        batch_start_time = time.time()
-        logger.info(f"Starting batch processing of {len(batch_filings)} filings")
-
-        for i, filing_meta in enumerate(batch_filings, 1):
-            try:
-                html_content = self._download_filing_content(filing_meta)
-
-                if html_content:
-                    result = self.process_filing(filing_meta, html_content)
-                    results.append(result)
-                else:
-                    # Manejar fallo de descarga
-                    filing_id = self.db.create_or_update_filing(filing_meta)
-                    self.dlq.add_filing(
-                        filing_id,
-                        "Failed to download content",
-                        float(filing_meta.get("file_size_mb", 0.0)),
-                        "network",
-                    )
-                    results.append({"success": False, "error": "Download failed", "filing_id": filing_id})
-
-                # Progreso cada 10
-                if i % 10 == 0:
-                    logger.info(f"Processed {i}/{len(batch_filings)} filings in batch")
-
-            except Exception as e:
-                logger.error(f"Error processing filing in batch: {e}")
-                results.append(
-                    {
-                        "success": False,
-                        "error": str(e),
-                        "accession_number": filing_meta.get("accession_number", "unknown"),
-                    }
-                )
-
-        batch_duration = time.time() - batch_start_time
-        successful = sum(1 for r in results if r.get("success", False))
-        logger.info(
-            f"Batch processing completed: {successful}/{len(batch_filings)} successful in {batch_duration:.2f}s"
-        )
+    def process_batch(self, filings: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        """Process discovered filings one by one (each one downloads its submission)."""
+        results = []
+        started = time.time()
+        for i, meta in enumerate(filings, 1):
+            results.append(self.process_filing(meta))
+            if i % 10 == 0:
+                logger.info(f"Batch progress: {i}/{len(filings)}")
+        ok = sum(1 for r in results if r["success"])
+        logger.info(f"Batch done: {ok}/{len(filings)} successful in {time.time() - started:.1f}s")
         return results
 
-    def process_night_batch(self, batch_size: int = 50) -> Dict[str, Any]:
-        """
-        Reprocesa lote nocturno desde DLQ.
-
-        Args:
-            batch_size: Tamaño del lote a procesar
-
-        Returns:
-            Dict: Resumen del procesamiento nocturno
-        """
-        logger.info(f"Starting night batch processing (max {batch_size} filings)")
-
-        night_batch = self.dlq.get_night_batch(batch_size)
-        if not night_batch:
-            logger.info("No filings available for night batch processing")
-            return {"processed": 0, "successful": 0, "failed": 0, "duration": 0.0}
-
-        start_time = time.time()
+    def process_night_batch(self, batch_size: Optional[int] = None) -> Dict[str, Any]:
+        """Retry dead-letter entries whose retry time has come, with their suggested tier."""
+        batch = self.dlq.get_night_batch(
+            batch_size or settings.night_batch_size, settings.DLQ_MAX_FILE_SIZE_MB
+        )
+        started = time.time()
         successful = 0
-        failed = 0
-
-        for filing_data in night_batch:
-            try:
-                html_content = self._download_filing_content(filing_data)
-                if html_content:
-                    suggested_tier = filing_data.get("suggested_tier", "limited")
-                    result = self._process_with_tier(suggested_tier, html_content, filing_data)
-
-                    if result.get("success", False):
-                        self.db.save_processing_result(filing_data["filing_id"], result, suggested_tier)
-                        self.dlq.mark_as_processed(filing_data["filing_id"], True)
-                        successful += 1
-                        logger.info(
-                            f"Night batch: Successfully reprocessed filing {filing_data['filing_id']}"
-                        )
-                    else:
-                        self.dlq.mark_as_processed(filing_data["filing_id"], False)
-                        failed += 1
-                        logger.warning(
-                            f"Night batch: Failed to reprocess filing {filing_data['filing_id']}"
-                        )
-                else:
-                    self.dlq.mark_as_processed(filing_data["filing_id"], False)
-                    failed += 1
-
-            except Exception as e:
-                logger.error(
-                    f"Error in night batch processing filing {filing_data.get('filing_id')}: {e}"
-                )
-                self.dlq.mark_as_processed(filing_data.get("filing_id"), False)
-                failed += 1
-
-        duration = time.time() - start_time
+        for entry in batch:
+            result = self.process_filing(entry, force_tier=entry["suggested_tier"], is_retry=True)
+            self.dlq.mark_as_processed(entry["filing_id"], result["success"], result.get("error"))
+            successful += int(result["success"])
         summary = {
-            "processed": len(night_batch),
+            "processed": len(batch),
             "successful": successful,
-            "failed": failed,
-            "duration": duration,
-            "success_rate": (successful / len(night_batch)) * 100 if night_batch else 0.0,
+            "failed": len(batch) - successful,
+            "duration": time.time() - started,
         }
-        logger.info(f"Night batch completed: {summary}")
+        logger.info(f"Night batch: {summary}")
         return summary
 
-    # === PRIVADOS ===
-
-    def _mock_extractor(self, html_content: str, filing_meta: Dict[str, Any]) -> Dict[str, Any]:
-        """Mock extractor temporal para testing."""
-        return {
-            "success": True,
-            "tables": [
-                {
-                    "section": "mock_section",
-                    "data": [["Header1", "Header2"], ["Data1", "Data2"]],
-                    "row_count": 2,
-                    "column_count": 2,
-                    "type": "mock_table",
-                    "extraction_method": "mock",
-                }
-            ],
-            "sections": ["mock_section"],
-            "extraction_method": "mock",
-            "table_count": 1,
-            "processing_duration": 0.1,
-        }
-
-    def _determine_processing_tier(self, file_size_mb: float) -> str:
-        """Determina tier basado en tamaño de archivo."""
-        if file_size_mb > settings.LARGE_FILE_THRESHOLD:
-            return "dead_letter"
-        if file_size_mb > settings.MEDIUM_FILE_THRESHOLD:
-            return "minimal"
-        if file_size_mb > settings.SMALL_FILE_THRESHOLD:
-            return "limited"
-        return "standard"
-
-    def _process_with_tier(self, tier: str, html_content: str, filing_meta: Dict[str, Any]) -> Dict[str, Any]:
-        """Procesa con el tier especificado bajo timeout."""
-        if tier not in self.extractors:
-            raise ValueError(f"Unknown processing tier: {tier}")
-
-        extractor = self.extractors[tier]
-        timeout = settings.get_timeout_for_tier(tier)
-
-        with self.timeout_manager.timeout_context(timeout):
-            # Aquí se integra el parser híbrido
-            return self._hybrid_extraction_logic(html_content, filing_meta, tier)
-
-    def _handle_dead_letter_filing(self, filing_id: int, filing_meta: Dict[str, Any], file_size_mb: float) -> Dict[str, Any]:
-        """Maneja filing que va directo a dead letter queue."""
-        error_msg = f"File too large for processing: {file_size_mb}MB > {settings.LARGE_FILE_THRESHOLD}MB"
-        self.dlq.add_filing(filing_id, error_msg, file_size_mb, "file_too_large")
-        return {"success": False, "error": error_msg, "processing_tier": "dead_letter", "filing_id": filing_id}
-
-    def _handle_timeout_error(self, filing_id: Optional[int], filing_meta: Dict[str, Any], tier: str, error: str, duration: float) -> Dict[str, Any]:
-        """Maneja errores de timeout."""
-        file_size_mb = float(filing_meta.get("file_size_mb", 0.0))
-        self.dlq.add_filing(filing_id, f"Timeout in {tier} tier: {error}", file_size_mb, "timeout", tier)
-        if hasattr(self.metrics, "record_timeout"):
-            # opcional si implementas este método
-            self.metrics.record_timeout(tier, duration)  # type: ignore
-        return {
-            "success": False,
-            "error": error,
-            "error_type": "timeout",
-            "processing_tier": tier,
-            "processing_duration": duration,
-            "filing_id": filing_id,
-        }
-
-    def _handle_memory_error(self, filing_id: Optional[int], filing_meta: Dict[str, Any], tier: str, error: str, duration: float) -> Dict[str, Any]:
-        """Maneja errores de memoria."""
-        file_size_mb = float(filing_meta.get("file_size_mb", 0.0))
-        self.dlq.add_filing(filing_id, f"Memory error in {tier} tier: {error}", file_size_mb, "memory", tier)
-        return {
-            "success": False,
-            "error": error,
-            "error_type": "memory",
-            "processing_tier": tier,
-            "processing_duration": duration,
-            "filing_id": filing_id,
-        }
-
-    def _handle_general_error(self, filing_id: Optional[int], filing_meta: Dict[str, Any], tier: str, error: str, duration: float) -> Dict[str, Any]:
-        """Maneja errores generales."""
-        file_size_mb = float(filing_meta.get("file_size_mb", 0.0))
-        self.dlq.add_filing(filing_id, f"Processing error in {tier} tier: {error}", file_size_mb, "processing", tier)
-        return {
-            "success": False,
-            "error": error,
-            "error_type": "processing",
-            "processing_tier": tier,
-            "processing_duration": duration,
-            "filing_id": filing_id,
-        }
-
-    def _download_filing_content(self, filing_meta: Dict[str, Any]) -> Optional[str]:
-        """Descarga contenido del filing usando el cliente HTTP robusto."""
-        filing_url = filing_meta.get("filing_html_url")
-        if not filing_url:
-            logger.warning("No filing_html_url provided in filing_meta.")
-            return None
-        
-        return http_client.get_text(filing_url)
-
-    def _hybrid_extraction_logic(self, html_content: str, filing_meta: Dict[str, Any], tier: str) -> Dict[str, Any]:
-        """
-        Lógica de extracción híbrida que utiliza el nuevo sistema de parsers integrados.
-        """
-        start_time = time.time()
-        
-        # Usar el nuevo sistema de parsers si está disponible
-        if self.parser_manager.is_available():
-            logger.info(f"Using integrated parser system for tier: {tier}")
-            
-            # Procesar con el sistema de parsers integrados
-            parsing_result = self.parser_manager.parse_filing_content(
-                html_content, filing_meta, tier
-            )
-            
-            # El ParserManager ya devuelve el formato legacy compatible
-            return parsing_result
-        
-        else:
-            # Fallback al sistema legacy si los parsers no están disponibles
-            logger.warning("Parser system not available, using legacy extraction")
-            return self._legacy_extraction_logic(html_content, filing_meta, tier)
-    
-    def _legacy_extraction_logic(self, html_content: str, filing_meta: Dict[str, Any], tier: str) -> Dict[str, Any]:
-        """
-        Lógica de extracción legacy (sistema original).
-        """
-        from bs4 import BeautifulSoup
-
-        start_time = time.time()
-        soup = BeautifulSoup(html_content, 'lxml')
-        
-        # 1. Extraer metadatos y secciones
-        fund_meta = parsers.extract_fund_metadata(soup)
-        sections = parsers.extract_sections(html_content)
-        
-        # 2. Extraer tablas (la operación más costosa)
-        # La profundidad de la extracción de tablas puede depender del tier
-        if tier == "standard":
-            tables = parsers.extract_tables(html_content)
-        elif tier == "limited":
-            # Versión limitada: solo las primeras N tablas
-            tables = parsers.extract_tables(html_content)[:10]
-        else: # minimal
-            tables = []
-
-        # 3. (Opcional) Extraer datos XBRL si existen
-        # Esto requeriría descargar y pasar el contenido del XML
-        xbrl_metrics = {}
-        # xbrl_url = ... (lógica para encontrar la URL del XBRL)
-        # if xbrl_url:
-        #     xml_content = http_client.get_text(xbrl_url)
-        #     if xml_content:
-        #         xbrl_metrics = parsers.extract_xbrl_metrics(xml_content)
-
-        duration = time.time() - start_time
-        
-        # Construir el resultado para guardar en la base de datos
-        # Nota: Esto no guarda directamente, solo prepara los datos.
-        # El guardado se hará en el `DatabaseManager`.
-        return {
-            "success": True,
-            "fund_metadata": fund_meta,
-            "sections": sections,
-            "tables": tables,
-            "xbrl_metrics": xbrl_metrics,
-            "table_count": len(tables),
-            "section_count": len(sections),
-            "processing_duration": duration,
-            "extraction_method": f"legacy_{tier}"
-        }
-
-    def _save_enhanced_parser_results(self, filing_id: int, processing_result: Dict[str, Any], tier: str):
-        """
-        Guarda resultados mejorados del sistema de parsers.
-        
-        Args:
-            filing_id: ID del filing
-            processing_result: Resultado del procesamiento
-            tier: Tier de procesamiento
-        """
-        try:
-            # Crear un pseudo ParsingResult desde el processing_result para compatibilidad
-            # Esto es útil si el sistema de parsers generó información adicional
-            
-            if processing_result.get("parser_timing"):
-                logger.debug(f"Enhanced parser data available for filing {filing_id}")
-                
-                # Aquí podríamos extraer y guardar información adicional
-                # que el nuevo sistema de parsers proporciona pero que el sistema legacy no maneja
-                
-                parser_name = processing_result["parser_timing"].get("parser_name", "unknown")
-                parsing_time = processing_result["parser_timing"].get("parsing_time", 0.0)
-                
-                logger.info(
-                    f"Filing {filing_id} processed with parser {parser_name} "
-                    f"in {parsing_time:.2f}s (tier: {tier})"
-                )
-                
-        except Exception as e:
-            logger.warning(f"Error saving enhanced parser results for filing {filing_id}: {e}")
-
-    # === MÉTRICAS/REPORTES ===
-
     def get_processing_summary(self) -> Dict[str, Any]:
-        """Obtiene resumen de procesamiento usando ORM y métricas locales."""
-        try:
-            today_metrics = self.db.get_daily_metrics()
-            dlq_stats = self.dlq.get_retry_statistics()
-            parser_status = self.parser_manager.get_parser_status()
-            
-            return {
-                "daily_metrics": today_metrics,
-                "dlq_statistics": dlq_stats,
-                "system_metrics": self.metrics.daily_metrics.daily_report(),
-                "parser_system": parser_status
-            }
-        except Exception as e:
-            logger.error(f"Error getting processing summary: {e}")
-            return {}
+        return {
+            "daily_metrics": self.db.get_daily_metrics(),
+            "dlq_statistics": self.dlq.get_retry_statistics(),
+            "parsers": {"sgml": self.sgml_parser is not None, "xbrl": self.xbrl_parser is not None},
+        }
 
-    def cleanup_old_data(self, days_to_keep: int = 90) -> Dict[str, int]:
-        """Limpia datos antiguos en BD y DLQ."""
-        try:
-            cleanup_results = self.db.cleanup_old_data(days_to_keep)
-            dlq_cleanup = self.dlq.cleanup_old_entries(days_to_keep)
-            cleanup_results["dlq_entries"] = dlq_cleanup
-            logger.info(f"Data cleanup completed: {cleanup_results}")
-            return cleanup_results
-        except Exception as e:
-            logger.error(f"Error during data cleanup: {e}")
+    def cleanup_old_data(self, days_to_keep: Optional[int] = None) -> Dict[str, int]:
+        days = days_to_keep or settings.DATA_RETENTION_DAYS
+        result = self.db.cleanup_old_data(days)
+        result["dlq_entries"] = self.dlq.cleanup_old_entries(days)
+        return result
+
+    # === Steps ===
+
+    def _download(self, meta: Dict[str, Any]) -> str:
+        url = meta.get("filing_url")
+        if not url:
+            raise ProcessingFailure("No filing_url to download the submission from", "network")
+        text = self.http.get_text(url)
+        if not text:
+            raise ProcessingFailure(f"Failed to download {url}", "network")
+        return text
+
+    def _parse_header(self, content: str) -> Dict[str, Any]:
+        """Header fields from the SGML header; empty if there is none or it cannot be parsed."""
+        if self.sgml_parser is None or not self.sgml_parser.is_compatible(content[:20000]):
             return {}
+        # Only the header is needed here; documents are split separately.
+        end = content.find("</SEC-HEADER>")
+        header_text = content[: end + len("</SEC-HEADER>")] if end != -1 else content
+        result = self.sgml_parser.parse(header_text)
+        if not result.success or result.metadata is None:
+            logger.warning(f"SGML header not parsed: {result.error_message}")
+            return {}
+        return self._metadata_to_dict(result.metadata)
+
+    @staticmethod
+    def _metadata_to_dict(metadata: FilingMetadata) -> Dict[str, Any]:
+        return {
+            "accession_number": metadata.accession_number,
+            "cik": metadata.cik,
+            "company_name": metadata.company_name,
+            "form_type": metadata.form_type,
+            "filing_date": metadata.filing_date,
+            "period_of_report": metadata.period_of_report,
+            "sic": metadata.sic,
+            "state_of_incorporation": metadata.state_of_incorporation,
+            "fiscal_year_end": metadata.fiscal_year_end,
+            "business_address": metadata.business_address,
+            "business_phone": metadata.business_phone,
+        }
+
+    def _extract(self, content: str, meta: Dict[str, Any], tier: str) -> Dict[str, Any]:
+        documents = split_submission(content)
+        primary = primary_document(documents, meta.get("form_type"))
+        base_url = (meta.get("filing_url") or "").rsplit("/", 1)[0]
+
+        doc_records = [
+            {
+                "sequence": d["sequence"],
+                "filename": d["filename"],
+                "type": d["type"],
+                "description": d["description"],
+                "size_bytes": d["size_bytes"],
+                "url": f"{base_url}/{d['filename']}" if base_url and d["filename"] else None,
+                "is_primary": d is primary,
+            }
+            for d in documents
+        ]
+
+        if primary is None:
+            logger.warning("No HTML document in submission: only header data is stored")
+            extracted: Dict[str, Any] = {"fund_metadata": {}, "tables": [], "sections": []}
+        else:
+            extracted = EXTRACTORS[tier].extract(primary["text"], meta)
+
+        facts: List[Dict[str, Any]] = []
+        if tier != "minimal" and primary is not None and self.xbrl_parser is not None:
+            if self.xbrl_parser.is_compatible(primary["text"][:200000]):
+                xbrl_result = self.xbrl_parser.parse(primary["text"])
+                if xbrl_result.success:
+                    facts = [self._fact_to_dict(f) for f in xbrl_result.xbrl_facts if f.name]
+                else:
+                    logger.warning(f"Inline XBRL not parsed: {xbrl_result.error_message}")
+
+        return {
+            "success": True,
+            "documents": doc_records,
+            "fund_metadata": extracted["fund_metadata"],
+            "tables": extracted["tables"],
+            "sections": extracted["sections"],
+            "xbrl_facts": facts,
+            "parsing": {
+                "sgml_parsed": False,  # set by the caller from the header result
+                "xbrl_parsed": bool(facts),
+            },
+        }
+
+    @staticmethod
+    def _fact_to_dict(fact: XBRLFact) -> Dict[str, Any]:
+        return {
+            "concept": fact.name,
+            "value": fact.value,
+            "unit_ref": fact.unit,
+            "context_ref": fact.context_ref,
+            "decimals": fact.decimals,
+            "scale": fact.scale,
+            "additional_attributes": fact.additional_attributes,
+        }
+
+    # === Failures ===
+
+    def _handle_failure(
+        self,
+        filing_id: Optional[int],
+        meta: Dict[str, Any],
+        tier: Optional[str],
+        error: str,
+        failure_type: str,
+        start: float,
+        is_retry: bool,
+        details: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        size_mb = float(meta.get("file_size_mb") or 0.0)
+        logger.error(f"Filing {meta.get('accession_number') or filing_id} failed ({failure_type}): {error}")
+        self.metrics.record_failure()
+
+        if filing_id is None and meta.get("accession_number") and meta.get("cik"):
+            # Failed before the filing was stored (e.g. download): store it so it can be retried.
+            try:
+                filing_id = self.db.create_or_update_filing(meta)
+            except Exception as e:
+                logger.error(f"Could not register failed filing: {e}")
+
+        if filing_id is not None:
+            self.db.log_operation(filing_id, f"process_{tier or 'unknown'}", "failed", error)
+            if is_retry:
+                self.db.update_filing_processing_status(filing_id, None, "dead_letter")
+            else:
+                self.dlq.add_filing(filing_id, error, size_mb, failure_type, tier, details)
+        return self._failure(filing_id, tier, error, failure_type, start)
+
+    @staticmethod
+    def _failure(filing_id, tier, error, failure_type, start) -> Dict[str, Any]:
+        return {
+            "success": False,
+            "filing_id": filing_id,
+            "processing_tier": tier,
+            "error": error,
+            "error_type": failure_type,
+            "processing_duration": time.time() - start,
+        }

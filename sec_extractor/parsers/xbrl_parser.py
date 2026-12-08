@@ -203,7 +203,11 @@ class XBRLParser(BaseParser):
             XBRLFact object or None if conversion fails
         """
         try:
-            # Map common field names (secxbrl may use different keys)
+            # secxbrl format: {"_val": ..., "_attributes": {name, unitref, ...}, "_context": {...}}
+            if "_attributes" in fact_data:
+                return self._convert_secxbrl_fact(fact_data)
+
+            # Generic dict format
             name = fact_data.get("name") or fact_data.get("concept") or fact_data.get("element")
             value = fact_data.get("value") or fact_data.get("content") or fact_data.get("text")
             
@@ -255,6 +259,45 @@ class XBRLParser(BaseParser):
             logger.warning(f"Failed to convert fact: {e}")
             return None
     
+    @staticmethod
+    def _convert_secxbrl_fact(fact_data: Dict[str, Any]) -> Optional[XBRLFact]:
+        """Convert one fact as returned by secxbrl.parse_inline_xbrl."""
+        attributes = dict(fact_data.get("_attributes") or {})
+        name = attributes.pop("name", None)
+        if not name:
+            return None
+        context = fact_data.get("_context") or {}
+
+        def as_int(value: Any) -> Optional[int]:
+            try:
+                return int(value)
+            except (TypeError, ValueError):
+                return None  # e.g. decimals="INF"
+
+        decimals = attributes.pop("decimals", None)
+        scale = attributes.pop("scale", None)
+        extra: Dict[str, Any] = {k: v for k, v in attributes.items() if k != "unitref"}
+        if decimals == "INF":
+            extra["decimals"] = "INF"
+        for key in ("startdate", "enddate", "instant"):
+            if context.get(f"context_period_{key}"):
+                extra[f"period_{key}"] = context[f"context_period_{key}"]
+        if context.get("context_entity_identifier"):
+            extra["entity_identifier"] = context["context_entity_identifier"]
+        members = context.get("context_entity_segment_explicitmember")
+        if members:
+            extra["dimensions"] = members
+
+        return XBRLFact(
+            name=name,
+            value=fact_data.get("_val", ""),
+            unit=attributes.get("unitref"),
+            context_ref=context.get("_contextref") or attributes.get("contextref"),
+            decimals=as_int(decimals),
+            scale=as_int(scale),
+            additional_attributes=extra or None,
+        )
+
     def _extract_basic_metadata(self, content: str) -> Optional[FilingMetadata]:
         """
         Extract basic metadata from XBRL content.

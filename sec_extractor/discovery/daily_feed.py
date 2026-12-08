@@ -21,7 +21,7 @@ MASTER_INDEX_REGEX = re.compile(
     r"^(?P<cik>\d+)\|"
     r"(?P<company_name>.+?)\|"
     r"(?P<form_type>[-A-Z0-9/ ]+?)\|"
-    r"(?P<date_filed>\d{4}-\d{2}-\d{2})\|"
+    r"(?P<date_filed>\d{4}-?\d{2}-?\d{2})\|"  # daily indexes: YYYYMMDD; full indexes: YYYY-MM-DD
     r"edgar/data/(?P<file_name>.*)$"
 )
 
@@ -65,15 +65,17 @@ class DailyFeed:
             f"{target_date.year}/QTR{quarter}/master.{target_date.strftime('%Y%m%d')}.idx"
         )
 
+    @staticmethod
+    def _iso_date(value: str) -> str:
+        return value if "-" in value else f"{value[:4]}-{value[4:6]}-{value[6:8]}"
+
     def _parse_master_index(self, index_content: str, form_types: Optional[List[str]]) -> List[Dict]:
         """
         Analiza el contenido de un índice maestro y extrae los metadatos de los filings.
         """
         filings = []
-        # Omitir el encabezado del archivo de índice
-        lines = index_content.splitlines()[11:]
-
-        for line in lines:
+        # Header and separator lines do not match the regex, so no line count is assumed.
+        for line in index_content.splitlines():
             match = MASTER_INDEX_REGEX.match(line.strip())
             if not match:
                 continue
@@ -93,8 +95,10 @@ class DailyFeed:
                 "cik": filing_data['cik'],
                 "company_name": filing_data['company_name'].strip(),
                 "form_type": filing_data['form_type'].strip(),
-                "filing_date": filing_data['date_filed'],
+                "filing_date": self._iso_date(filing_data['date_filed']),
                 "accession_number": accession_number,
+                # Full submission (.txt): SGML header plus every document of the filing.
+                "filing_url": f"{self.client.BASE_URL}/Archives/edgar/data/{filing_data['file_name']}",
             })
         
         logger.info(f"Encontrados {len(filings)} filings para los tipos {form_types or 'todos'}.")

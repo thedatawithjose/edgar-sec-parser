@@ -43,8 +43,9 @@ def get_filings_to_reprocess(db_session: Session, cik: str) -> list[dict]:
             "cik": f.cik,
             "company_name": f.company_name,
             "form_type": f.form_type,
-            "filing_date": f.filing_date.isoformat() if f.filing_date else None,
+            "filing_date": f.filed_at.isoformat() if f.filed_at else None,
             "period_of_report": f.period_of_report.isoformat() if f.period_of_report else None,
+            "filing_url": f.filing_url,
             "filing_html_url": f.filing_html_url,
             "file_size_mb": f.file_size_mb,
         })
